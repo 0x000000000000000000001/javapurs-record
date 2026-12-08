@@ -3,6 +3,7 @@ module Test.Main where
 import Prelude
 
 import Effect (Effect)
+import Effect.Ref as Ref
 import Record (delete, equal, get, insert, merge, modify, rename, set)
 import Record.Builder as Builder
 import Record.Unsafe (unsafeHas)
@@ -66,3 +67,46 @@ main = do
     let { x, y, z } = Builder.build (Builder.flip Builder.union { x: 1, y: "y" }) { y: 2, z: true }
           :: { x :: Int, y :: Int, y :: String, z :: Boolean }
     in x == 1 && y == 2 && z
+
+  -- Keep the composed builder opaque to constant folding, as callers such as
+  -- Yoga.JSON do when constructing a builder through typeclass dictionaries.
+  chainRef <- Ref.new (Builder.insert x 41
+    >>> Builder.insert y "kept"
+    >>> Builder.modify x (_ + 1)
+    >>> Builder.rename y z
+    >>> Builder.delete x)
+  chain <- Ref.read chainRef
+  let built = Builder.buildFromScratch chain
+  assert' "Record.Builder dynamic chain from scratch" $
+    built.z == "kept" && not (unsafeHas "x" built) && not (unsafeHas "y" built)
+
+  modifyRef <- Ref.new (Builder.modify x (_ + 1))
+  modifyBuilder <- Ref.read modifyRef
+  assert' "Record.Builder modify a fresh record" $
+    (Builder.build modifyBuilder { x: 41 }).x == 42
+
+  deleteRef <- Ref.new (Builder.delete x)
+  deleteBuilder <- Ref.read deleteRef
+  let deleted = Builder.build deleteBuilder { x: 41, y: 7 }
+  assert' "Record.Builder delete from a fresh record" $
+    deleted.y == 7 && not (unsafeHas "x" deleted)
+
+  renameRef <- Ref.new (Builder.rename x z)
+  renameBuilder <- Ref.read renameRef
+  let renamed = Builder.build renameBuilder { x: 41, y: 7 }
+  assert' "Record.Builder rename in a fresh record" $
+    renamed.z == 41 && renamed.y == 7 && not (unsafeHas "x" renamed)
+
+  sourceRef <- Ref.new { x: 21, y: "source" }
+  source <- Ref.read sourceRef
+  captureRef <- Ref.new (\_ -> source)
+  capture <- Ref.read captureRef
+  updateRef <- Ref.new (Builder.modify x (_ + (capture unit).x)
+    >>> Builder.rename y z)
+  update <- Ref.read updateRef
+  let first = Builder.build update source
+      second = Builder.build update source
+  assert' "Record.Builder preserves captured source and can be reused" $
+    first.x == 42 && first.z == "source" && second.x == 42 && second.z == "source"
+      && (capture unit).x == 21 && (capture unit).y == "source"
+      && not (unsafeHas "z" (capture unit))
